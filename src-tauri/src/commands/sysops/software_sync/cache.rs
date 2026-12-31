@@ -5,7 +5,9 @@
  *
  * 工作流程：
  * 1. 遍历每个 (owner, repo)，调 check_and_extend_cache 判断缓存状态
- * 2. Hit/Extend：加入 skip_keys（后续跳过 batch 检查），并从缓存重算版本生成结果条目
+ * 2. Hit/Extend：仅当缓存能为该仓库「全部」包重算版本时，才加入 skip_keys 并生成结果条目；
+ *    只要有一个包无法重算（典型：asset 正则包，缓存快照不含 release assets），整个仓库
+ *    都不 skip，放行到网络检查（网络路径 release_tags.rs 正确处理 asset 正则）
  * 3. Recalculate/Deleted/Miss：不跳过，进入后续网络检查
  *
  * 设计要点：
@@ -79,15 +81,38 @@ pub fn check_github_cache(
                                 );
                                 // 不加入 skip，回退网络检查
                             } else {
-                                skip.insert((owner.clone(), repo.clone()));
-                                for task in &repo_tasks {
-                                    let pkg_regex = task.version_extract_regex.as_deref();
-                                    let version = recompute_version_from_tags(&tags, pkg_regex);
-                                    if let Some(v) = version {
+                                // 两阶段：先确认缓存能服务该仓库的「全部」包，再决定是否 skip。
+                                //
+                                // asset 正则（匹配资产文件名，如 affine-*-linux-x64.deb）无法套在
+                                // tag 名（v0.27.4）上；缓存快照只存 tags + releases 元数据，不含
+                                // release assets 文件名，因此这类包无法从缓存重算版本。若仍把整个
+                                // 仓库加入 skip_keys，该包既拿不到缓存结果、又不进网络检查，会被
+                                // 静默丢弃（affine-bin 曾因此返回空版本）。
+                                //
+                                // 规则：只要有任意一个包无法从缓存重算版本，整个仓库就不 skip，
+                                // 全部进入网络检查——网络路径 release_tags.rs 已正确处理 asset 正则。
+                                let computed: Vec<(&PackageTask, Option<String>)> = repo_tasks
+                                    .iter()
+                                    .copied()
+                                    .map(|task| {
+                                        let pkg_regex = task.version_extract_regex.as_deref();
+                                        (task, recompute_version_from_tags(&tags, pkg_regex))
+                                    })
+                                    .collect();
+
+                                let unserved: Vec<&str> = computed
+                                    .iter()
+                                    .filter(|(_, v)| v.is_none())
+                                    .map(|(t, _)| t.pkgname.as_str())
+                                    .collect();
+
+                                if unserved.is_empty() {
+                                    skip.insert((owner.clone(), repo.clone()));
+                                    for (task, version) in &computed {
                                         hit_results.push(UpstreamCheckResult {
                                             pkgname: task.pkgname.clone(),
                                             software_id: task.software_id,
-                                            upstream_version: v,
+                                            upstream_version: version.clone().unwrap(),
                                             is_outdated: false,
                                             license_spdx_id: None,
                                             language_names: Vec::new(),
@@ -96,19 +121,29 @@ pub fn check_github_cache(
                                             _repo: String::new(),
                                         });
                                     }
-                                }
-                                let result_type = if matches!(result, CacheCheckResult::Hit) {
-                                    "缓存命中"
+                                    let result_type = if matches!(result, CacheCheckResult::Hit) {
+                                        "缓存命中"
+                                    } else {
+                                        "缓存顺延"
+                                    };
+                                    info!(
+                                        "[GitHub Cache] {}:{} {}，{} 个包从缓存获取版本",
+                                        owner,
+                                        repo,
+                                        result_type,
+                                        repo_tasks.len()
+                                    );
                                 } else {
-                                    "缓存顺延"
-                                };
-                                info!(
-                                    "[GitHub Cache] {}:{} {}，{} 个包从缓存获取版本",
-                                    owner,
-                                    repo,
-                                    result_type,
-                                    repo_tasks.len()
-                                );
+                                    // 缓存快照无法服务这些包（典型：asset 正则包），必须放行到网络，
+                                    // 否则它们会被 skip 掉且无任何结果。
+                                    info!(
+                                        "[GitHub Cache] {}:{} 缓存有效但 {} 个包无法从缓存重算版本（{}），整个仓库进入网络检查",
+                                        owner,
+                                        repo,
+                                        unserved.len(),
+                                        unserved.join(", ")
+                                    );
+                                }
                             }
                         }
                         _ => warn!("[GitHub Cache] {}:{} 缓存读取失败", owner, repo),

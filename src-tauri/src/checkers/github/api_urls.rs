@@ -72,9 +72,15 @@ pub(crate) fn tags_first_url(owner: &str, repo: &str, per_page: impl Display) ->
 }
 
 /// 指定 sha / 分支的最新一个 commit 端点
+///
+/// 注意：`sha` 可能是分支名，而分支名可含 `+` 等特殊字符（如 FFBox 的默认分支
+/// `6.0+`）。查询串中的 `+` 会被服务端按 form-urlencoded 规则解码为空格，
+/// 导致 commits API 404（表现为「获取 commits 失败」、-git 包取不到版本），
+/// 因此这里必须做百分号编码。
 pub(crate) fn commits_url(owner: &str, repo: &str, sha: &str) -> String {
     let base = repo_base(owner, repo);
-    format!("{base}/commits?sha={sha}&per_page=1")
+    let encoded: String = url::form_urlencoded::byte_serialize(sha.as_bytes()).collect();
+    format!("{base}/commits?sha={encoded}&per_page=1")
 }
 
 /// compare 端点（计算某个 tag commit 到分支 HEAD 的提交差异）
@@ -128,6 +134,11 @@ mod tests {
         assert_eq!(
             commits_url("o", "r", "main"),
             "https://api.github.com/repos/o/r/commits?sha=main&per_page=1"
+        );
+        // 分支名含 `+`：必须编码为 %2B，否则服务端解码成空格导致 404
+        assert_eq!(
+            commits_url("o", "r", "6.0+"),
+            "https://api.github.com/repos/o/r/commits?sha=6.0%2B&per_page=1"
         );
         assert_eq!(
             compare_url("o", "r", "v1", "main"),

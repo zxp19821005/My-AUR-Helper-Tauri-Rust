@@ -6,6 +6,7 @@
 use log::info;
 use tauri::State;
 
+use crate::commands::fileops::backup_dedup::parse_pkg_filename;
 use crate::commands::fileops::cache_dirs::{
     extract_pkgname_from_cache, find_cache_file, get_cache_dirs,
 };
@@ -76,16 +77,22 @@ pub async fn backup_cache_to_subdirectory(
                 // 复制文件
                 match tokio::fs::copy(&src_path, &target_file).await {
                     Ok(_) => {
-                        // 插入备份记录
-                        let pkgname = extract_pkgname_from_cache(filename).unwrap_or_default();
+                        // 插入备份记录：版本字段必须从文件名解析，
+                        // 否则列表会显示空 epoch / 版本 / 架构（历史缺陷），
+                        // 且带 epoch 的包（如 linuxqq-5:3.2.36_55123-1）无法参与版本比较
+                        let parsed = parse_pkg_filename(filename).unwrap_or_else(|| {
+                            let name = extract_pkgname_from_cache(filename).unwrap_or_default();
+                            (name, 0, String::new(), String::new(), String::new())
+                        });
+                        let (name, epoch, pkgver, pkgrel, arch) = parsed;
                         let bs = BackupSoftware {
                             id: None,
-                            name: pkgname,
+                            name,
                             filename: filename.clone(),
-                            epoch: 0,
-                            pkgver: String::new(),
-                            pkgrel: String::new(),
-                            arch: String::new(),
+                            epoch,
+                            pkgver,
+                            pkgrel,
+                            arch,
                             subdirectory: if subdirectory.is_empty() {
                                 None
                             } else {
@@ -99,7 +106,17 @@ pub async fn backup_cache_to_subdirectory(
                                 e
                             ))
                         })?;
-                        db.insert_backup_software(&bs)?;
+                        // 同一文件重复备份时刷新原记录，避免产生重复行
+                        match db.get_backup_software_by_filename(filename) {
+                            Ok(Some(existing)) => {
+                                if let Some(id) = existing.id {
+                                    db.refresh_backup_software_parsed(id, &bs)?;
+                                }
+                            }
+                            _ => {
+                                db.insert_backup_software(&bs)?;
+                            }
+                        }
                         success_count += 1;
                         info!("[缓存备份] 已备份 {} 到 {}", filename, target_dir.display());
                     }

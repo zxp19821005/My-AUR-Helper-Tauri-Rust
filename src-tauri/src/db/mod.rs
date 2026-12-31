@@ -28,6 +28,7 @@ mod enum_licenses;
 mod enum_programming_languages;
 pub(crate) mod github_tag_cache;
 mod github_tag_cache_extend; // GitHub tags 缓存增量校验（check_and_extend_cache）
+mod github_tag_cache_parse; // 缓存快照纯解析函数（tags 解码 / 按包正则重算版本）
 mod lock; // 数据库锁统一获取（lock_db）
 mod migration_aur;
 mod migration_backup;

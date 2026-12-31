@@ -26,6 +26,9 @@ mod release;
 /// latest release 无匹配资产时的 tags 回退解析（区分 tag 正则 / asset 正则）
 mod release_tags;
 
+/// release tags 候选的发布通道预筛（从 release_tags.rs 拆分以符合行数约束）
+mod release_tags_candidates;
+
 /// GitHub Releases 历史遍历扫描（分页 + 资产过滤回退）
 mod release_history;
 

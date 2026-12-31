@@ -105,6 +105,35 @@ impl Database {
             .collect())
     }
 
+    /// 刷新备份记录中「从文件名解析」的字段
+    ///
+    /// 用于修复历史脏记录：早先的缓存备份路径只写入了包名，epoch / 版本 /
+    /// pkgrel / 架构 均为空，列表里显示为空白且无法参与版本比较。
+    /// 扫描目录时若发现同名记录已存在但字段缺失或变化，用重新解析的值覆盖。
+    ///
+    /// # 参数
+    /// - `id`: 备份记录 ID
+    /// - `bs`: 重新解析后的记录（仅使用解析字段与路径字段）
+    pub fn refresh_backup_software_parsed(&self, id: i64, bs: &BackupSoftware) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE backup_software SET
+                name=?1, epoch=?2, pkgver=?3, pkgrel=?4, arch=?5,
+                subdirectory=?6, full_path=?7
+             WHERE id=?8",
+            rusqlite::params![
+                bs.name,
+                bs.epoch,
+                bs.pkgver,
+                bs.pkgrel,
+                bs.arch,
+                bs.subdirectory,
+                bs.full_path,
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
     /// 清空备份表并重置自增 ID
     /// @returns 删除的记录数
     pub fn clear_backup_software(&self) -> AppResult<usize> {

@@ -32,6 +32,7 @@ import BackupRowActions from "../components/backup/BackupRowActions.vue";
 import BackupInfoDialog from "../components/backup/BackupInfoDialog.vue";
 import BackupSudoersDialog from "../components/backup/BackupSudoersDialog.vue";
 import { Icon } from "../icons";
+import { errorText } from "@/utils/errors";
 
 const footer = inject(FOOTER_KEY)!;
 
@@ -89,7 +90,7 @@ async function handleClearTable() {
     await fetchEntries();
     await loadSubdirectories();
   } catch (e) {
-    addMessage(footer, "error", `清空失败: ${e}`);
+    addMessage(footer, "error", `清空失败: ${errorText(e)}`);
   } finally {
     loading.value = false;
   }
@@ -107,7 +108,7 @@ async function handleScanDirectory() {
     await fetchEntries();
     await loadSubdirectories();
   } catch (e) {
-    addMessage(footer, "error", `扫描失败: ${e}`);
+    addMessage(footer, "error", `扫描失败: ${errorText(e)}`);
   } finally {
     scanning.value = false;
   }
@@ -130,7 +131,7 @@ async function handleDeduplicate() {
     }
     await fetchEntries();
   } catch (e) {
-    addMessage(footer, "error", `去重失败: ${e}`);
+    addMessage(footer, "error", `去重失败: ${errorText(e)}`);
   } finally {
     loading.value = false;
   }
@@ -145,7 +146,7 @@ async function rowDelete(id: number, filename: string) {
     await fetchEntries();
     await loadSubdirectories();
   } catch (e) {
-    addMessage(footer, "error", `删除失败: ${e}`);
+    addMessage(footer, "error", `删除失败: ${errorText(e)}`);
   } finally {
     loading.value = false;
   }

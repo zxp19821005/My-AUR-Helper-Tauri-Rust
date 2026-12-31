@@ -2,11 +2,12 @@
  * errors.ts - 前端错误判断与格式化工具
  *
  * 功能：
+ * - errorText: 把任意错误值转成可读文本（兼容 Tauri 的 `{ type, message }` 错误对象）
  * - isNetworkError: 判断错误是否属于网络类（关键词表统一维护）
  * - formatErrorMessage: 把错误格式化为用户可见的提示文案
  *
  * 工作流程：
- * 1. String(e) 统一转成文本，网络判定在 lowercase 文本上做关键词匹配；
+ * 1. errorText(e) 统一转成文本（优先取对象上的 message），网络判定在其 lowercase 文本上做关键词匹配；
  * 2. 网络异常返回 `${context}：网络异常，请检查网络连接后重试。`，并在原始文本
  *    超过 60 字时追加「（详情见日志）」；其余返回 `${context}失败：${msg}`。
  *
@@ -26,13 +27,33 @@ const NETWORK_ERROR_KEYWORDS = [
 ];
 
 /**
+ * 把任意错误值转成可读文本
+ *
+ * Tauri 命令返回的 `AppError` 序列化为 `{ type, message }` 对象，
+ * 直接 `String(e)` 只会得到 `[object Object]`（备份/缓存详情弹窗曾显示
+ * 「获取信息失败: [object Object]」）。这里优先取 `message` 字段。
+ *
+ * @param e - catch 到的任意错误对象
+ * @returns 可读的错误文本
+ */
+export function errorText(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e && typeof e === "object") {
+    const message = (e as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
+    if (message !== undefined && message !== null) return String(message);
+  }
+  return String(e);
+}
+
+/**
  * 判断错误是否为网络相关错误
  *
  * @param e - catch 到的任意错误对象
  * @returns 命中任一网络关键词返回 true
  */
 export function isNetworkError(e: unknown): boolean {
-  const msg = String(e).toLowerCase();
+  const msg = errorText(e).toLowerCase();
   return NETWORK_ERROR_KEYWORDS.some((keyword) => msg.includes(keyword));
 }
 
@@ -44,7 +65,7 @@ export function isNetworkError(e: unknown): boolean {
  * @returns 可直接展示给用户的提示文案
  */
 export function formatErrorMessage(e: unknown, context: string): string {
-  const msg = String(e);
+  const msg = errorText(e);
   if (isNetworkError(e)) {
     return `${context}：网络异常，请检查网络连接后重试。${msg.length > 60 ? "（详情见日志）" : ""}`;
   }

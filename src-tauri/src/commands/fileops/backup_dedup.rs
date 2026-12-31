@@ -1,18 +1,23 @@
 //! backup_dedup.rs - 备份去重逻辑
 //!
 //! 功能：
+//! - parse_pkg_filename: 解析 .pkg.tar.zst 文件名（包名 / epoch / 版本 / pkgrel / 架构）
 //! - collect_pkg_map: 按包名分组所有备份记录
-//! - collect_files_to_delete: 比较版本，收集需要删除的旧版本文件
+//! - plan_dedup（见 backup_dedup/plan.rs）: 比较版本，产出删除计划
 //! - DeduplicateResult: 去重结果结构体
 //! - deduplicate_backups: 软件去重（保留最新版本，删除旧版本文件和记录）
 use crate::db::Database;
 use crate::errors::AppResult;
-use log::info;
+use log::{info, warn};
 use specta::Type;
 use tauri::{Emitter, State};
 use tokio::fs;
 
 use crate::AppState;
+
+mod plan;
+
+pub use plan::{plan_dedup, DedupPlan};
 
 /// 备份去重结果
 #[derive(Debug, Clone, serde::Serialize, Type)]
@@ -23,7 +28,7 @@ pub struct DeduplicateResult {
 }
 
 /// 单条备份包条目（替代 (i64, String, String, String) tuple，消除类型复杂度告警）
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct BackupPkgEntry {
     /// 备份记录 ID
     pub id: i64,
@@ -88,42 +93,6 @@ pub fn collect_pkg_map(db: &Database) -> AppResult<PkgBackupMap> {
     Ok(pkg_map)
 }
 
-/// 比较版本，收集需要删除的旧版本文件
-pub fn collect_files_to_delete(pkg_map: &PkgBackupMap) -> Vec<BackupPkgEntry> {
-    let mut files_to_delete = Vec::new();
-    let compare_versions = crate::versions::comparison::compare_versions;
-
-    for entries in pkg_map.values() {
-        if entries.len() <= 1 {
-            continue;
-        }
-        let mut best_idx = 0;
-        for i in 1..entries.len() {
-            let cmp = compare_versions(&entries[i].version, &entries[best_idx].version);
-            if cmp == crate::versions::comparison::VersionComparison::GreaterThan {
-                best_idx = i;
-            }
-        }
-        for (i, entry) in entries.iter().enumerate() {
-            if i != best_idx {
-                files_to_delete.push(entry.clone());
-                info!(
-                    "[备份管理] 标记删除旧版本: {} (最新: {})",
-                    entry.filename, entries[best_idx].filename
-                );
-            }
-        }
-    }
-
-    info!(
-        "[备份管理] 共 {} 个包存在多版本，需删除 {} 个旧文件",
-        pkg_map.values().filter(|v| v.len() > 1).count(),
-        files_to_delete.len()
-    );
-
-    files_to_delete
-}
-
 /// 软件去重：保留最新版本，删除旧版本文件和记录
 #[tauri::command]
 #[specta::specta]
@@ -147,14 +116,17 @@ pub async fn deduplicate_backups(
         collect_pkg_map(&db)?
     };
 
-    let files_to_delete = collect_files_to_delete(&pkg_map);
-    let total = files_to_delete.len();
+    let plan = plan_dedup(&pkg_map);
+    let total = plan.files.len();
+    // 已确认可清理的数据库记录：重复记录（只删记录）+ 删文件成功 / 文件本就不存在
+    let mut record_ids: Vec<i64> = plan.duplicate_records.iter().map(|e| e.id).collect();
 
-    for (i, entry) in files_to_delete.iter().enumerate() {
+    for (i, entry) in plan.files.iter().enumerate() {
         let file_path = std::path::Path::new(&entry.full_path);
         match fs::remove_file(file_path).await {
             Ok(()) => {
                 result.removed_files += 1;
+                record_ids.push(entry.id);
                 info!("[备份管理] 已删除旧备份文件: {}", entry.full_path);
                 // 发送进度事件（使用 unwrap 忽略 emitter 未连接的情况）
                 let _ = app.emit(
@@ -167,7 +139,25 @@ pub async fn deduplicate_backups(
                     }),
                 );
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 文件已不存在（历史误删 / 手工移走）：清掉悬空记录，不计入删除文件数
+                warn!(
+                    "[备份管理] 旧备份文件已不存在，仅清理记录: {}",
+                    entry.full_path
+                );
+                record_ids.push(entry.id);
+                let _ = app.emit(
+                    "dedup-progress",
+                    serde_json::json!({
+                        "current": i + 1,
+                        "total": total,
+                        "pkgname": &entry.filename,
+                        "message": format!("[{}/{}] 清理悬空记录: {}", i + 1, total, entry.filename),
+                    }),
+                );
+            }
             Err(e) => {
+                // 文件删不掉时保留记录，避免出现「文件在、记录没了」的孤儿文件
                 result
                     .errors
                     .push(format!("删除文件失败 {}: {}", entry.full_path, e));
@@ -189,18 +179,25 @@ pub async fn deduplicate_backups(
             crate::errors::AppError::DatabaseError(format!("获取数据库锁失败: {}", e))
         })?;
 
-        for entry in &files_to_delete {
-            match db.delete_backup_software(entry.id) {
+        for id in &record_ids {
+            match db.delete_backup_software(*id) {
                 Ok(()) => {
                     result.removed_records += 1;
                 }
                 Err(e) => {
                     result
                         .errors
-                        .push(format!("删除数据库记录失败 id={}: {}", entry.id, e));
+                        .push(format!("删除数据库记录失败 id={}: {}", id, e));
                 }
             }
         }
+    }
+
+    if !plan.duplicate_records.is_empty() {
+        info!(
+            "[备份管理] 已清理 {} 条指向同一文件的重复记录（文件保留）",
+            plan.duplicate_records.len()
+        );
     }
 
     info!(
@@ -208,4 +205,37 @@ pub async fn deduplicate_backups(
         result.removed_files, result.removed_records
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    //! 文件名解析回归测试：带 epoch 的包（`pkgname-epoch:pkgver-pkgrel-arch`）
+    //! 必须正确拆出 epoch，否则备份/缓存列表的版本列全为空、去重比较失效。
+
+    use super::parse_pkg_filename;
+
+    /// 带 epoch 的包名：epoch / 版本 / pkgrel / 架构 全部正确拆出
+    #[test]
+    fn test_parse_pkg_filename_extracts_epoch() {
+        let (name, epoch, version, pkgrel, arch) =
+            parse_pkg_filename("linuxqq-5:3.2.36_55123-1-x86_64.pkg.tar.zst")
+                .expect("应能解析带 epoch 的包名");
+        assert_eq!(name, "linuxqq");
+        assert_eq!(epoch, 5);
+        assert_eq!(version, "3.2.36_55123");
+        assert_eq!(pkgrel, "1");
+        assert_eq!(arch, "x86_64");
+    }
+
+    /// 不带 epoch 的常规包名：epoch 为 0，版本原样保留
+    #[test]
+    fn test_parse_pkg_filename_without_epoch() {
+        let (name, epoch, version, pkgrel, arch) =
+            parse_pkg_filename("foo-bar-1.2.3-4-any.pkg.tar.zst").expect("应能解析常规包名");
+        assert_eq!(name, "foo-bar");
+        assert_eq!(epoch, 0);
+        assert_eq!(version, "1.2.3");
+        assert_eq!(pkgrel, "4");
+        assert_eq!(arch, "any");
+    }
 }

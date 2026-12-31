@@ -125,6 +125,11 @@ pub async fn sync_from_pkgbuild(
                 // 查询数据库中已有的记录，保留用户手动设置的字段
                 let final_sw = match db.get_software_by_name(&parsed_sw.pkgname)? {
                     Some(mut existing) => {
+                        // 用户是否已手动配置上游地址（决定检查器类型能否被 PKGBUILD 推断值覆盖）
+                        let user_configured_upstream = existing
+                            .upstream_url
+                            .as_deref()
+                            .is_some_and(|u| !u.trim().is_empty());
                         // 保留用户手动设置的字段，仅在字段为空时用 PKGBUILD 解析值填充
                         if existing.upstream_url.is_none() {
                             existing.upstream_url = parsed_sw.upstream_url;
@@ -135,11 +140,15 @@ pub async fn sync_from_pkgbuild(
                         if existing.language_ids.is_empty() {
                             existing.language_ids = parsed_sw.language_ids;
                         }
-                        // 保留用户手动设置的检查选项
-                        // package_type_id、checker_type_id、check_test_versions、check_binary_files、auto_check_enabled
-                        // 始终使用 PKGBUILD 解析的值（因为这些值可以从 PKGBUILD 中准确推断）
+                        // package_type_id、check_test_versions、check_binary_files、auto_check_enabled
+                        // 始终使用 PKGBUILD 解析的值（可从 PKGBUILD 准确推断）
                         existing.package_type_id = parsed_sw.package_type_id;
-                        existing.checker_type_id = parsed_sw.checker_type_id;
+                        // 检查器类型与上游地址绑定：用户已配置上游地址时保留其检查器，
+                        // 否则 PKGBUILD 推断值（-bin → GitHubAPI）会把手工选择的
+                        // HTTP 页面 / Redirect / Browser 检查器覆盖掉
+                        if !user_configured_upstream {
+                            existing.checker_type_id = parsed_sw.checker_type_id;
+                        }
                         existing.check_test_versions = parsed_sw.check_test_versions;
                         existing.check_binary_files = parsed_sw.check_binary_files;
                         existing.auto_check_enabled = parsed_sw.auto_check_enabled;

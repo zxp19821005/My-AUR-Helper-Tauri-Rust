@@ -130,6 +130,7 @@ pub async fn scan_backup_directory(
     }
 
     let mut count = 0;
+    let mut refreshed = 0;
     {
         let db = state.db.lock().map_err(|e| {
             crate::errors::AppError::DatabaseError(format!("获取数据库锁失败: {}", e))
@@ -138,10 +139,6 @@ pub async fn scan_backup_directory(
         for (filename, name, epoch, version, pkgrel, arch, subdirectory, full_path) in
             &scanned_files
         {
-            if let Ok(Some(_existing)) = db.get_backup_software_by_filename(filename) {
-                continue;
-            }
-
             let bs = BackupSoftware {
                 id: None,
                 name: name.clone(),
@@ -154,6 +151,29 @@ pub async fn scan_backup_directory(
                 full_path: full_path.clone(),
             };
 
+            let existing = db.get_backup_software_by_filename(filename).unwrap_or(None);
+            if let Some(existing) = existing {
+                // 已存在记录：历史脏数据（epoch / 版本 / 架构为空）不会因「跳过」被修复，
+                // 这里按文件名重新解析的结果刷新，保证列表与版本比较可用
+                let stale = existing.name != *name
+                    || existing.epoch != *epoch
+                    || existing.pkgver != *version
+                    || existing.pkgrel != *pkgrel
+                    || existing.arch != *arch
+                    || existing.subdirectory != *subdirectory
+                    || existing.full_path != *full_path;
+                let stale_id = if stale { existing.id } else { None };
+                if let Some(id) = stale_id {
+                    match db.refresh_backup_software_parsed(id, &bs) {
+                        Ok(_) => refreshed += 1,
+                        Err(e) => {
+                            error!("[备份管理] 刷新备份记录失败 ({}): {}", filename, e);
+                        }
+                    }
+                }
+                continue;
+            }
+
             match db.insert_backup_software(&bs) {
                 Ok(_) => count += 1,
                 Err(e) => {
@@ -163,7 +183,10 @@ pub async fn scan_backup_directory(
         }
     }
 
-    info!("[备份管理] 扫描完成，新增 {} 条备份记录", count);
+    info!(
+        "[备份管理] 扫描完成，新增 {} 条备份记录，刷新 {} 条历史记录",
+        count, refreshed
+    );
     Ok(count)
 }
 

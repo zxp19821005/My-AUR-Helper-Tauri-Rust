@@ -33,6 +33,9 @@ use crate::checkers::github::binary_check::{extract_version_from_assets, has_lin
 use crate::checkers::github::graphql_batch_helpers::has_file_extension;
 use crate::checkers::github::graphql_batch_tags::fill_tags;
 use crate::checkers::github::release::build_github_request;
+use crate::checkers::github::release_tags_candidates::{
+    channel_from_asset_regex, filter_by_channel,
+};
 use crate::checkers::github::tags::tag_looks_like_version;
 use crate::checkers::utils::clean_version;
 use crate::errors::AppResult;
@@ -75,7 +78,7 @@ pub async fn resolve_via_tags(
     }
 
     // 2) 选候选 tag（已按 pushed_at DESC，最新在前）
-    let candidates = select_candidates(&all_tags, tag_regex);
+    let candidates = select_candidates(&all_tags, tag_regex, asset_regex);
     if candidates.is_empty() {
         debug!(
             "[二进制检查] {}: tags 中未找到匹配 {:?} 的版本",
@@ -106,8 +109,13 @@ pub async fn resolve_via_tags(
 /// - `tag_regex` 为 `Some`（tag 语义）：只保留正则命中的 tag（如 electron v10 线）；
 ///   无命中时返回空 vec，调用方据此判定"该 major 线在本仓库不存在"
 /// - `tag_regex` 为 `None`（asset 语义或无正则）：退化为「形状像版本号」的 tag，
-///   最终版本交由资产校验决定
-fn select_candidates(all_tags: &[String], tag_regex: Option<&str>) -> Vec<String> {
+///   最终版本交由资产校验决定。若 asset 正则带通道词（如 `-stable`），先按通道
+///   预筛——避免 stable 版本被大量 canary/beta tag 淹没而超出候选校验上限
+fn select_candidates(
+    all_tags: &[String],
+    tag_regex: Option<&str>,
+    asset_regex: Option<&str>,
+) -> Vec<String> {
     match tag_regex {
         Some(re) => match regex::Regex::new(re) {
             Ok(compiled) => all_tags
@@ -120,11 +128,15 @@ fn select_candidates(all_tags: &[String], tag_regex: Option<&str>) -> Vec<String
                 Vec::new()
             }
         },
-        None => all_tags
-            .iter()
-            .filter(|t| tag_looks_like_version(t))
-            .cloned()
-            .collect(),
+        None => {
+            let channel = asset_regex.and_then(channel_from_asset_regex);
+            let prefiltered = filter_by_channel(all_tags, channel.as_ref());
+            prefiltered
+                .iter()
+                .filter(|t| tag_looks_like_version(t))
+                .cloned()
+                .collect()
+        }
     }
 }
 

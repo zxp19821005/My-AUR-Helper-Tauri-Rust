@@ -35,6 +35,7 @@ import StandardizedTable from "../components/common/StandardizedTable.vue";
 import CacheRowActions from "../components/cache/CacheRowActions.vue";
 import CacheSudoersModal from "../components/cache/CacheSudoersModal.vue";
 import { Icon } from "../icons";
+import { errorText } from "@/utils/errors";
 
 const footer = inject(FOOTER_KEY)!;
 
@@ -111,7 +112,7 @@ async function handleScan() {
     await fetchEntries();
   } catch (e) {
     console.error("[缓存管理] 扫描失败:", e);
-    addMessage(footer, "error", `扫描缓存目录失败: ${e}`);
+    addMessage(footer, "error", `扫描缓存目录失败: ${errorText(e)}`);
   } finally {
     scanning.value = false;
   }
@@ -125,7 +126,7 @@ async function handleClearTable() {
     await loadEntries();
     addMessage(footer, "success", `已清空缓存表，删除 ${count} 条记录`);
   } catch (e) {
-    addMessage(footer, "error", `清空失败: ${e}`);
+    addMessage(footer, "error", `清空失败: ${errorText(e)}`);
   } finally {
     loading.value = false;
   }

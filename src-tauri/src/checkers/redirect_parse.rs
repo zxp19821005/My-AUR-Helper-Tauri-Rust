@@ -71,6 +71,53 @@ pub(crate) fn extract_js_redirect(html: &str) -> Option<String> {
     None
 }
 
+/// 将字符串中的 %XX 百分号编码解码为原始字节（非法 % 序列原样保留）
+///
+/// 用途：Content-Disposition 的文件名常为 RFC 5987 百分号编码
+/// （如 `filename*=UTF-8''nfs-browser_6.0.1-m3%2B16nfs5_amd64.deb`，
+/// `%2B` 即 `+`）。版本提取前先解码，否则提取结果会带 `%2B` 脏字符、
+/// 甚至因分隔符被编码而完全匹配失败。
+pub(crate) fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 3 <= bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 5987 编码的文件名：%2B 应解码为 `+`，其余字符原样保留
+    #[test]
+    fn test_percent_decode_rfc5987_filename() {
+        let cd = "attachment; filename*=UTF-8''nfs-browser_6.0.1-m3%2B16nfs5_amd64.deb";
+        assert_eq!(
+            percent_decode(cd),
+            "attachment; filename*=UTF-8''nfs-browser_6.0.1-m3+16nfs5_amd64.deb"
+        );
+    }
+
+    /// 非法 % 序列（%zz / 截断的 %）原样保留，不 panic
+    #[test]
+    fn test_percent_decode_keeps_invalid_sequences() {
+        assert_eq!(percent_decode("a%zzb"), "a%zzb");
+        assert_eq!(percent_decode("trailing%"), "trailing%");
+        assert_eq!(percent_decode("%41"), "A");
+    }
+}
+
 /// 抓取页面引用的 JS 打包产物，对合并后的文本套用版本正则。
 /// 用于 SPA 把下载地址拼在 JS 里、且无任何 HTTP/HTML 重定向的情况（如 flomo）。
 /// 每抓完一个脚本就立即尝试匹配，命中即返回，避免无谓下载后续脚本。

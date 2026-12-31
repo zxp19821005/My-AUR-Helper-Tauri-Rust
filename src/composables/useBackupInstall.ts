@@ -13,6 +13,7 @@ import { useSudoers } from "./useSudoers";
 import type { BackupSoftwareEntry } from "../types";
 import * as backupApi from "@/api/backup";
 import * as sudoersApi from "@/api/sudoers";
+import { errorText } from "@/utils/errors";
 
 export function useBackupInstall() {
   const footer = inject(FOOTER_KEY)!;
@@ -50,7 +51,7 @@ export function useBackupInstall() {
       const output = await backupApi.getPackageFileInfo(entry.full_path);
       infoDialogContent.value = output;
     } catch (e) {
-      infoDialogContent.value = `获取信息失败: ${e}`;
+      infoDialogContent.value = `获取信息失败: ${errorText(e)}`;
     } finally {
       infoDialogLoading.value = false;
     }

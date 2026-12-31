@@ -20,11 +20,47 @@ use crate::AppState;
 pub async fn list_backup_software(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<BackupSoftwareEntry>> {
-    let db = state
-        .db
-        .lock()
-        .map_err(|e| crate::errors::AppError::DatabaseError(format!("获取数据库锁失败: {}", e)))?;
-    db.get_all_backup_entries()
+    let entries = {
+        let db = state.db.lock().map_err(|e| {
+            crate::errors::AppError::DatabaseError(format!("获取数据库锁失败: {}", e))
+        })?;
+        db.get_all_backup_entries()?
+    };
+    Ok(fill_missing_version_fields(entries))
+}
+
+/// 补齐历史记录中缺失的版本字段（epoch / 版本 / pkgrel / 架构）
+///
+/// 早期「缓存备份到子目录」只写入了包名，其余字段为空，列表显示空白、
+/// 架构筛选与版本比较失效。这里按文件名重新解析补齐，保证已有记录立即正常显示；
+/// 持久化修复由 `scan_backup_directory` 在扫描时完成。
+///
+/// # 参数
+/// - `entries`: 数据库读出的备份记录
+///
+/// # 返回
+/// - 版本字段已补齐的记录列表（原顺序不变）
+fn fill_missing_version_fields(mut entries: Vec<BackupSoftwareEntry>) -> Vec<BackupSoftwareEntry> {
+    for entry in &mut entries {
+        if !entry.pkgver.is_empty() && !entry.arch.is_empty() {
+            continue;
+        }
+        if let Some((_name, epoch, pkgver, pkgrel, arch)) =
+            crate::commands::fileops::backup_dedup::parse_pkg_filename(&entry.filename)
+        {
+            if entry.pkgver.is_empty() {
+                entry.pkgver = pkgver;
+                entry.pkgrel = pkgrel;
+            }
+            if entry.arch.is_empty() {
+                entry.arch = arch;
+            }
+            if entry.epoch == 0 {
+                entry.epoch = epoch;
+            }
+        }
+    }
+    entries
 }
 
 /// 清空备份表

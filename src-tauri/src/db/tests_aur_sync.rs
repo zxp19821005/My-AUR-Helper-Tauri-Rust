@@ -169,3 +169,40 @@ fn test_recompute_outdated_with_aur_out_of_date_signal() {
     let stored = db.get_software_by_name("flagged-bin").unwrap().unwrap();
     assert!(stored.is_outdated, "版本相同 + AUR OutOfDate 应提示更新");
 }
+
+/// 已配置上游地址的包：AUR 同步不得覆盖用户选择的检查器类型
+///
+/// 回归用例（115-browser-bin）：用户手工配置 HTTP 页面检查器，
+/// AUR 同步按包名后缀推断为 GitHubAPI，不得改写用户选择。
+#[test]
+fn test_existing_configured_package_keeps_checker_type() {
+    let db = setup_db();
+    let mut initial = sample_sw(
+        "115-browser-bin",
+        Some("https://appversion.115.com/1/web/1.0/api/chrome"),
+    );
+    initial.checker_type_id = CheckerType::Http;
+    initial.package_type_id = PackageType::Binary;
+    db.insert_software(&initial).unwrap();
+
+    // AUR 侧只能按包名后缀推断：-bin → Binary + GitHubAPI
+    let mut from_aur = sample_sw("115-browser-bin", None);
+    from_aur.package_type_id = PackageType::Binary;
+    from_aur.checker_type_id = CheckerType::GitHubAPI;
+    from_aur.check_binary_files = true;
+    db.upsert_software_from_aur(&from_aur).unwrap();
+
+    let stored = db.get_software_by_name("115-browser-bin").unwrap().unwrap();
+    assert_eq!(
+        stored.checker_type_id,
+        CheckerType::Http,
+        "用户已配置上游地址时，检查器类型必须保留，实际为 {:?}",
+        stored.checker_type_id
+    );
+    assert_eq!(stored.package_type_id, PackageType::Binary);
+    assert_eq!(
+        stored.upstream_url.as_deref(),
+        Some("https://appversion.115.com/1/web/1.0/api/chrome"),
+        "上游地址同样必须保留"
+    );
+}

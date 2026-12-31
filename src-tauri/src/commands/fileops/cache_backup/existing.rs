@@ -189,7 +189,18 @@ pub async fn backup_cache_to_existing(
                                             e
                                         ))
                                     })?;
-                                    db.insert_backup_software(&bs)?;
+                                    // 写入备份记录：同名文件已有记录时刷新而非重复插入，
+                                    // 否则同一物理文件被多条记录引用（去重时会把保留项的文件误删）
+                                    match db.get_backup_software_by_filename(filename) {
+                                        Ok(Some(existing)) => {
+                                            if let Some(id) = existing.id {
+                                                db.refresh_backup_software_parsed(id, &bs)?;
+                                            }
+                                        }
+                                        _ => {
+                                            db.insert_backup_software(&bs)?;
+                                        }
+                                    }
                                     success_count += 1;
                                     info!(
                                         "[缓存备份] 已备份 {} ({} -> {}) 到 {}",

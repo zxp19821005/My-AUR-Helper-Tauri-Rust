@@ -1,5 +1,5 @@
 /**
- * redirect.rs - HTTP 重定向版本检查器
+ * redirect/checker.rs - HTTP 重定向版本检查器实现
  *
  * 功能：通过跟踪 HTTP 重定向获取最终 URL，并从中提取版本号。
  *
@@ -9,63 +9,27 @@
  *    a. HTTP 3xx 的 Location 头
  *    b. HTML <meta http-equiv="refresh" content="N; url=...">
  *    c. 内联 JS 重定向（window.location* = "url" / window.location.replace("url")）
- * 3. 每次跳转后用版本正则/URL 提取版本
+ * 3. 每次跳转后用版本正则/URL 提取版本；一旦提取到版本立即结束 ——
+ *    落点可能是上百 MB 的二进制文件（如 dingtalk 395MB deb），多余请求纯属浪费
  * 4. 兜底：若最终响应是 SPA（下载地址由 JS 在打包产物里拼接，无 Location/无 meta-refresh），
  *    则抓取页面引用的 <script src> 并对 JS 文本套用版本正则（如 flomo 把版本写死在 bundle 里）
  *
  * 支持版本格式：/v1.2.3、-v1.2.3 等常见版本 URL 格式。
- * URL 解析 / JS 重定向 / 脚本扫描等纯函数见同目录 redirect_parse.rs。
+ * URL 解析 / JS 重定向 / 脚本扫描等纯函数见 checkers/redirect_parse.rs。
  */
 use crate::checkers::helpers::{finish_check, MissingVersionLog};
+use crate::checkers::redirect_parse::*;
+use crate::checkers::trait_def::{CheckOptions, CheckResult, VersionChecker};
+use crate::checkers::utils::{extract_version_from_url, extract_version_with_regex};
 use crate::errors::AppResult;
 use async_trait::async_trait;
-use log::{debug, info, warn};
+use log::{debug, info};
 use reqwest::Client;
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
-use super::redirect_parse::*;
-use super::trait_def::{CheckOptions, CheckResult, VersionChecker};
-use super::utils::{extract_version_from_url, extract_version_with_regex};
-
-/// 最大重定向次数，防止无限循环
-const MAX_REDIRECTS: usize = 5;
-
-/// 重定向检查专用客户端（不自动跟随重定向，带浏览器 UA），进程级复用以避免重复构建连接池
-static REDIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
-
-/// 获取重定向检查专用客户端单例
-///
-/// 注意：代理不在此处全局配置。RedirectChecker 检查的是任意 URL（包括
-/// 非 GitHub 域名），不应强制走代理。如需代理，仅在具体请求中按需注入。
-fn redirect_client() -> &'static Client {
-    REDIRECT_CLIENT.get_or_init(|| {
-        Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .build()
-            .expect("初始化重定向检查客户端失败")
-    })
-}
-
-/// 不校验证书的兜底客户端单例。
-///
-/// 仅当上游 TLS 证书过期/不可信导致安全请求失败时启用（如 wiz.cn 的
-/// `*.wiz.cn` 证书于 2026-11-05 过期，浏览器可手动跳过但 reqwest 默认拒绝）。
-/// 与 `redirect_client` 共享「不自动跟随重定向 + 浏览器 UA」策略，仅关闭 TLS 校验。
-/// 该客户端只用于拉取公开版本信息（无鉴权），且每次启用都会打 WARN 日志以便审计。
-static REDIRECT_CLIENT_INSECURE: OnceLock<Client> = OnceLock::new();
-
-fn insecure_redirect_client() -> &'static Client {
-    REDIRECT_CLIENT_INSECURE.get_or_init(|| {
-        Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .danger_accept_invalid_certs(true)
-            .build()
-            .expect("初始化重定向检查兜底客户端失败")
-    })
-}
+use super::client::{
+    insecure_redirect_client, redirect_client, warn_insecure_fallback, MAX_REDIRECTS,
+};
 
 pub struct RedirectChecker;
 
@@ -129,10 +93,7 @@ impl VersionChecker for RedirectChecker {
                 // 仅用于拉取公开版本信息，并打 WARN 日志以便审计。
                 Err(e) => {
                     if e.is_connect() {
-                        warn!(
-                            "[HTTP 重定向] 安全请求失败（{}），启用不校验证书的兜底请求: {}",
-                            e, current_url
-                        );
+                        warn_insecure_fallback(&e, &current_url);
                         insecure_redirect_client()
                             .get(&current_url)
                             .header("Referer", &current_url)
@@ -166,23 +127,33 @@ impl VersionChecker for RedirectChecker {
                 current_url = resolve_url(&current_url, &loc);
                 if version.is_none() {
                     version = self.extract_version(&current_url, version_extract_regex);
+                    // 版本已从重定向目标 URL 提取到：直接结束。
+                    // 落点可能是上百 MB 的二进制文件（如 dingtalk 395MB deb），
+                    // 再发一次请求纯属浪费，还可能触发 body 下载。
+                    if version.is_some() {
+                        break 'redirects;
+                    }
                 }
                 continue;
             }
 
             // 2) 头级别版本提取（Content-Disposition 文件名 / 当前 URL），命中即结束。
             //    避免下载完整响应体：二进制落点（AppImage/deb…可达上百 MB）版本号就在文件名/CD 中。
+            //    CD 文件名常为 RFC 5987 百分号编码（%2B 即 +），提取前先解码
             let cd_version = cd_hdr
                 .as_ref()
-                .and_then(|d| self.extract_version(d, version_extract_regex));
+                .map(|d| percent_decode(d))
+                .and_then(|d| self.extract_version(&d, version_extract_regex));
             let url_version = self.extract_version(&current_url, version_extract_regex);
             let from_cd = cd_version.is_some();
             if version.is_none() {
                 version = cd_version.or(url_version);
             }
 
-            // 是否还需下载 body：完全没提取到→必须（meta-refresh/JS/SPA）；仅 URL 命中且像 HTML→下载；CD 或二进制落点→跳过。
-            let need_body = version.is_none() || (!from_cd && !response_is_binary(&resp));
+            // 是否还需下载 body：二进制落点的 body 一定是文件本身（可达上百 MB），
+            // 不可能含 HTML 重定向，无论是否提取到版本都不应下载；
+            // 非 HTML 页面（HTML）→ 没提取到或仅 URL 命中时下载（找 meta-refresh/JS/SPA）。
+            let need_body = !response_is_binary(&resp) && (version.is_none() || !from_cd);
 
             if !need_body {
                 debug!("[HTTP 重定向] 已从 URL/Content-Disposition 提取可信版本，跳过 body 下载");
@@ -190,7 +161,16 @@ impl VersionChecker for RedirectChecker {
             }
 
             // 仅当头级别未拿到可信版本时才下载 body（典型为 HTML 页面）
-            debug!("[HTTP 重定向] 头级别未提取到可信版本，下载 body 解析内联重定向/脚本");
+            // 注意：version 已有值时也会走到这里（URL 版本可信但响应是 HTML，
+            // 需检查页面内是否有指向真实下载地址的二次重定向），日志如实区分
+            if version.is_none() {
+                debug!("[HTTP 重定向] 头级别未提取到可信版本，下载 body 解析内联重定向/脚本");
+            } else {
+                debug!(
+                    "[HTTP 重定向] 已提取版本 {:?} 但响应非二进制落点，下载 body 检查内联重定向",
+                    version
+                );
+            }
             let body = resp.text().await?;
 
             // 3) HTML <meta http-equiv="refresh"> 重定向
@@ -199,6 +179,9 @@ impl VersionChecker for RedirectChecker {
                 current_url = resolve_url(&current_url, &url);
                 if version.is_none() {
                     version = self.extract_version(&current_url, version_extract_regex);
+                    if version.is_some() {
+                        break 'redirects; // 同 Location：拿到版本即结束，不再请求落点
+                    }
                 }
                 continue;
             }
@@ -209,6 +192,9 @@ impl VersionChecker for RedirectChecker {
                 current_url = resolve_url(&current_url, &url);
                 if version.is_none() {
                     version = self.extract_version(&current_url, version_extract_regex);
+                    if version.is_some() {
+                        break 'redirects; // 同 Location：拿到版本即结束，不再请求落点
+                    }
                 }
                 continue;
             }
@@ -260,31 +246,15 @@ fn response_is_binary(resp: &reqwest::Response) -> bool {
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
     // 二进制/归档类下载落点的 Content-Type 白名单：命中时版本号已含于 URL/文件名，无需下载 body
+    // 注意同时收录新旧两种 Debian 包类型：application/vnd.debian.binary-package（现役）
+    // 与 application/x-debian-package（旧称），只认旧称会误判 395MB 的 deb 为 HTML
     const BIN_CT: &str = "\
-application/octet-stream application/x-debian-package application/x-redhat-package-manager \
+application/octet-stream application/x-debian-package application/vnd.debian.binary-package \
+application/x-redhat-package-manager \
 application/vnd.appimage application/zip application/x-zip-compressed application/gzip \
 application/x-gzip application/x-xz application/x-tar application/x-7z-compressed \
 application/x-rar-compressed application/x-msdownload application/x-apple-diskimage \
 application/vnd.microsoft.portable-executable application/x-executable application/x-rpm \
 application/pdf image/ video/ audio/";
     BIN_CT.split_whitespace().any(|p| ct.starts_with(p))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 确保安全客户端与「不校验证书」兜底客户端均能成功构建，
-    /// 防止 reqwest TLS API（danger_accept_invalid_certs 等）漂移导致编译/运行时失败。
-    #[test]
-    fn test_redirect_clients_build() {
-        // 进程级单例，重复调用应返回同一实例且不 panic
-        let a = redirect_client();
-        let b = redirect_client();
-        assert!(std::ptr::eq(a, b));
-
-        let c = insecure_redirect_client();
-        let d = insecure_redirect_client();
-        assert!(std::ptr::eq(c, d));
-    }
 }

@@ -1,7 +1,9 @@
 //! github_tag_cache.rs - GitHub tags 缓存读写（按 owner+repo 存储快照，TTL 86400s）
 use crate::errors::AppResult;
-use log::debug;
 
+pub use super::github_tag_cache_parse::{
+    decode_tags, recompute_version_from_cache, recompute_version_from_tags,
+};
 use super::Database;
 /// 默认缓存失效时间（秒）
 pub const DEFAULT_CACHE_TTL_SECONDS: i64 = 86_400;
@@ -15,55 +17,6 @@ pub struct GithubTagCacheRow {
     pub tag_count: i32,
     pub data_json: String, // {"tags":[...],"releases":[...]}（按 pushedAt DESC）
     pub cached_version: Option<String>, // 增量校验用
-}
-
-/// 从缓存 JSON 构建 tags 列表。支持对象 `{"tags":[...]}` 和扁平数组 `[...]` 两种格式
-pub fn decode_tags(data_json: &str) -> Vec<String> {
-    let value: serde_json::Value = match serde_json::from_str(data_json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    if let Some(tags) = value.get("tags").and_then(|v| v.as_array()) {
-        return tags
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-    }
-    if let Some(arr) = value.as_array() {
-        return arr
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-    }
-    Vec::new()
-}
-
-/// 从 tags 列表按正则提取版本（tags 按 pushedAt DESC，首个匹配即该 major 线最新）
-/// 匹配成功时优先返回捕获组（与非缓存路径 extract_version_with_regex 语义一致），
-/// 无捕获组则返回整个匹配；无正则或无匹配时取第一个 tag（仓库最新版本）。
-pub fn recompute_version_from_tags(tags: &[String], regex: Option<&str>) -> Option<String> {
-    if tags.is_empty() {
-        return None;
-    }
-    if let Some(re_str) = regex {
-        match regex::Regex::new(re_str) {
-            Ok(re) => {
-                for tag in tags {
-                    if let Some(caps) = re.captures(tag) {
-                        // 与非缓存路径一致：有捕获组取 caps[1]，否则取整个匹配
-                        let version = if caps.len() > 1 {
-                            caps[1].to_string()
-                        } else {
-                            caps[0].to_string()
-                        };
-                        return Some(version);
-                    }
-                }
-            }
-            Err(e) => debug!("[GitHub Cache] 正则编译失败: {}", e),
-        }
-    }
-    tags.first().cloned()
 }
 
 /// 增量校验结果
@@ -81,12 +34,6 @@ pub enum CacheCheckResult {
     Miss,
 }
 
-/// 从缓存的 tags JSON 中重新计算最新版本（便捷封装）
-pub fn recompute_version_from_cache(data_json: &str, regex: Option<&str>) -> Option<String> {
-    let tags = decode_tags(data_json);
-    recompute_version_from_tags(&tags, regex)
-}
-
 impl Database {
     /// 获取当前生效的缓存 TTL（秒），读 settings.github_cache_ttl，默认为 86400
     pub fn get_cache_ttl_seconds(&self) -> AppResult<i64> {
@@ -100,14 +47,19 @@ impl Database {
         }
     }
 
-    /// 查询单条缓存（不检查 TTL）。找不到行时返回 Err(QueryReturnedNoRows)
+    /// 查询单条缓存（不检查 TTL）。找不到记录返回 Ok(None)，只有真实 DB 故障才返回 Err。
+    ///
+    /// query_row 在无匹配行时返回 QueryReturnedNoRows，这属于「无缓存」的正常业务场景，
+    /// 必须转成 Ok(None)，否则会冒泡成「数据库错误: Query returned no rows」，
+    /// 导致 check_and_extend_cache 的 `None => Miss` 分支永远走不到，
+    /// 每个首次检查的包都误报 WARN、把正常 Miss 伪装成数据库故障。
     pub fn get_cache(&self, owner: &str, repo: &str) -> AppResult<Option<GithubTagCacheRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT owner, repo, last_synced_at, tag_count, data_json, cached_version
              FROM github_tag_cache
              WHERE owner = ?1 AND repo = ?2",
         )?;
-        let row = stmt.query_row([owner, repo], |row| {
+        match stmt.query_row([owner, repo], |row| {
             Ok(GithubTagCacheRow {
                 owner: row.get(0)?,
                 repo: row.get(1)?,
@@ -116,9 +68,11 @@ impl Database {
                 data_json: row.get(4)?,
                 cached_version: row.get(5).ok(),
             })
-        })?;
-        // query_row 在找不到行时会返回 Error::QueryReturnedNoRows
-        Ok(Some(row))
+        }) {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// 批量查询所有缓存（用于统计/管理界面展示）
@@ -207,36 +161,44 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    //! get_cache 回归测试：缓存表无记录时必须返回 Ok(None)，不得冒泡成数据库错误。
 
-    fn tags(values: &[&str]) -> Vec<String> {
-        values.iter().map(|s| s.to_string()).collect()
+    use std::path::Path;
+
+    use super::Database;
+
+    fn setup_db() -> Database {
+        let db = Database::new(Path::new(":memory:")).expect("创建内存数据库失败");
+        db.initialize().expect("数据库初始化失败");
+        db
     }
 
-    /// 带捕获组时返回纯版本号（与非缓存路径 extract_version_with_regex 一致）
+    /// 无缓存记录 → Ok(None)（正常 Miss），而非 Err(QueryReturnedNoRows)
     #[test]
-    fn recompute_uses_capture_group() {
-        let all = tags(&["yuanbao2.94.0", "gtbc-1.1.3", "gtbc-1.0.0"]);
-        let got = recompute_version_from_tags(&all, Some(r"gtbc-(\d+\.\d+\.\d+)"));
-        assert_eq!(got, Some("1.1.3".to_string()));
+    fn test_get_cache_returns_none_when_no_row() {
+        let db = setup_db();
+        let got = db.get_cache("no-such-owner", "no-such-repo");
+        assert!(got.is_ok(), "无缓存记录不得返回数据库错误: {:?}", got.err());
+        assert!(got.unwrap().is_none(), "无记录应返回 Ok(None)");
     }
 
-    /// 无捕获组时返回整个匹配 tag（保持向后兼容）
+    /// 写入后再查询 → Ok(Some)，且 cached_version 为 NULL 时字段安全降级为 None
     #[test]
-    fn recompute_without_capture_group_returns_whole_match() {
-        let all = tags(&["yuanbao2.94.0", "gtbc-1.1.3"]);
-        let got = recompute_version_from_tags(&all, Some(r"gtbc-\d+\.\d+\.\d+"));
-        assert_eq!(got, Some("gtbc-1.1.3".to_string()));
-    }
-
-    /// 正则无匹配时回退到第一个 tag；无正则同样取第一个；空 tags 返回 None
-    #[test]
-    fn recompute_falls_back_to_first_tag() {
-        let all = tags(&["yuanbao2.94.0", "omofun-2.0.5"]);
-        let got = recompute_version_from_tags(&all, Some(r"gtbc-(\d+\.\d+\.\d+)"));
-        assert_eq!(got, Some("yuanbao2.94.0".to_string()));
-        let got_no_regex = recompute_version_from_tags(&all, None);
-        assert_eq!(got_no_regex, Some("yuanbao2.94.0".to_string()));
-        assert_eq!(recompute_version_from_tags(&[], Some(r"gtbc-\d+")), None);
+    fn test_get_cache_returns_row_after_upsert() {
+        let db = setup_db();
+        db.upsert_cache(
+            "some-owner",
+            "some-repo",
+            3,
+            r#"{"tags":["v1","v2","v3"]}"#,
+            None,
+        )
+        .expect("写入缓存失败");
+        let row = db
+            .get_cache("some-owner", "some-repo")
+            .unwrap()
+            .expect("应查到刚写入的缓存");
+        assert_eq!(row.tag_count, 3);
+        assert_eq!(row.cached_version, None);
     }
 }

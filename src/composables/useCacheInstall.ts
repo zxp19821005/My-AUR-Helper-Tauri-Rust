@@ -14,6 +14,7 @@ import { FOOTER_KEY, addMessage } from "./footer";
 import { useSudoers } from "./useSudoers";
 import * as cacheApi from "@/api/cache";
 import * as sudoersApi from "@/api/sudoers";
+import { errorText } from "@/utils/errors";
 
 export function useCacheInstall() {
   const footer = inject(FOOTER_KEY)!;
@@ -59,7 +60,7 @@ export function useCacheInstall() {
       const output = await cacheApi.getCachePackageInfo(fullPath);
       infoDialogContent.value = output;
     } catch (e) {
-      infoDialogContent.value = `获取信息失败: ${e}`;
+      infoDialogContent.value = `获取信息失败: ${errorText(e)}`;
     } finally {
       infoDialogLoading.value = false;
     }

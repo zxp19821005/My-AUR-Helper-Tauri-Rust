@@ -47,6 +47,20 @@ impl Database {
             // 重置会导致软件更新页丢失待更新标记）、language_id / version_extract_regex /
             // auto_check_enabled / skip_check_upstream（AUR 无数据源的用户偏好），
             // 避免全量覆盖造成的数据丢失。
+            //
+            // 检查器类型必须与上游地址成对保留：AUR 侧只能按包名后缀粗推断
+            // （-bin/-git/-appimage → GitHubAPI），若用户已手动配置上游地址并选定
+            // HTTP 页面 / Redirect / Browser 等检查器，覆盖会让检查器静默失效
+            // （典型：115-browser-bin 的 Http 检查器被改回 GitHubAPI）。
+            let user_configured_upstream = existing
+                .upstream_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+            let checker_type_id = if user_configured_upstream {
+                existing.checker_type_id.as_id()
+            } else {
+                sw.checker_type_id.as_id()
+            };
             self.conn.execute(
                 "UPDATE software_info SET
                     package_type_id=?1, checker_type_id=?2,
@@ -54,7 +68,7 @@ impl Database {
                  WHERE software_id=?5",
                 params![
                     sw.package_type_id.as_id(),
-                    sw.checker_type_id.as_id(),
+                    checker_type_id,
                     sw.check_test_versions as i32,
                     sw.check_binary_files as i32,
                     sid,
